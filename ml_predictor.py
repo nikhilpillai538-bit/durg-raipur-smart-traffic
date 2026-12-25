@@ -1,40 +1,26 @@
 # ml_predictor.py
 """
 Random Forest based travel-time / parking-occupancy forecaster for the
-Durg-Bhilai-Raipur corridor.
+Durg-Bhilai-Raipur corridor (NH-49 / GE Road).
 
-Synchronized with traffic_engine.py:
-  - Imports the SAME `CORRIDOR_NODES` coordinates, so both modules always
-    agree on where "Durg Station", "Telibandha Lake Raipur", etc. actually are.
-  - Reuses `MapplsTrafficEngine.classify_congestion()` so a "MODERATE TRAFFIC"
-    label means exactly the same thing whether it came from a live API call
-    or a model prediction.
-  - Can pull live readings straight from `MapplsTrafficEngine` and blend them
-    into the training set (`sync_with_live_engine`), so the model gradually
-    learns from real traffic instead of only synthetic data.
-  - Segment distances are derived from the real corridor coordinates
-    (haversine), so travel-time baselines scale correctly for any
-    origin/destination pair along the corridor, not just Durg -> Raipur.
-
-New capability requested: predicting travel time / parking availability for
-an arbitrary future hour (e.g. "6:00 PM next Tuesday") via
-`predict_for_future_datetime(...)` or the convenience
-`predict_next_weekday(weekday, hour, ...)`.
+Trains directly from structured CSV datasets (`durg_raipur_corridor_travel.csv`
+and/or real collected observations in `real_traffic_dataset.csv`).
 """
 
+import json
 import math
 import logging
 import datetime
-from dataclasses import dataclass, asdict
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Optional, List, Tuple
+from typing import Optional, List, Tuple, Dict, Any
 
 import numpy as np
 import pandas as pd
 import joblib
 from sklearn.ensemble import RandomForestRegressor
 from sklearn.model_selection import train_test_split
-from sklearn.metrics import mean_absolute_error
+from sklearn.metrics import mean_absolute_error, root_mean_squared_error, r2_score
 
 from traffic_engine import CORRIDOR_NODES, MapplsTrafficEngine
 
@@ -64,29 +50,30 @@ def haversine_km(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
 def corridor_path_distance_km(nodes: dict, origin: str, destination: str) -> float:
     """
     Distance along the corridor between two named nodes, summing consecutive
-    segment distances if both nodes exist in the ordered corridor, otherwise
-    falling back to a straight-line estimate with a road-winding factor.
+    segment distances if both nodes exist in the ordered corridor.
     """
-    names = list(nodes.keys())
+    merged_nodes = {**nodes, **CORRIDOR_NODES}
+    names = list(merged_nodes.keys())
     if origin in names and destination in names:
         i, j = names.index(origin), names.index(destination)
         lo, hi = min(i, j), max(i, j)
+        if lo == hi:
+            return 1.5
         dist = 0.0
         for k in range(lo, hi):
-            a, b = nodes[names[k]], nodes[names[k + 1]]
+            a, b = merged_nodes[names[k]], merged_nodes[names[k + 1]]
             dist += haversine_km(a["lat"], a["lon"], b["lat"], b["lon"])
-        return dist
-    # Fallback: straight-line * typical road-winding factor
-    o, d = nodes.get(origin), nodes.get(destination)
+        return max(dist, 1.0)
+
+    o, d = merged_nodes.get(origin), merged_nodes.get(destination)
     if o and d:
-        return haversine_km(o["lat"], o["lon"], d["lat"], d["lon"]) * 1.35
-    raise ValueError(f"Unknown corridor node(s): {origin!r} / {destination!r}")
+        return max(haversine_km(o["lat"], o["lon"], d["lat"], d["lon"]) * 1.35, 1.0)
+    return 15.0
 
 
 @dataclass
 class TrafficForecast:
-    """Mirrors TrafficResult from traffic_engine.py so both modules speak
-    the same schema downstream (dashboards, APIs, etc.)."""
+    """Mirrors TrafficResult from traffic_engine.py for downstream consumers."""
     origin: str
     destination: str
     target_datetime: str
@@ -97,15 +84,35 @@ class TrafficForecast:
     congestion_index: float
     status_label: str
     status_color: str
-    source: str  # "ml_prediction"
+    source: str = "ml_prediction"
 
 
 class TrafficPredictorEngine:
+    FEATURE_COLS = [
+        "hour",
+        "day_of_week",
+        "is_weekend",
+        "distance_km",
+        "origin_idx",
+        "dest_idx",
+    ]
+    FEATURE_LABELS = [
+        "Hour of Day",
+        "Day of Week",
+        "Is Weekend",
+        "Segment Distance (km)",
+        "Origin Node",
+        "Destination Node",
+    ]
+    PARKING_COLS = ["hour", "day_of_week", "is_weekend"]
+
     def __init__(
         self,
         corridor_nodes: dict = CORRIDOR_NODES,
-        reference_route: Tuple[str, str] = ("Durg Station", "Telibandha Lake Raipur"),
+        reference_route: Tuple[str, str] = ("Durg Railway Station", "Naya Raipur (Atal Nagar)"),
         model_dir: str = "models",
+        dataset_path: str = "durg_raipur_corridor_travel.csv",
+        real_dataset_path: str = "real_traffic_dataset.csv",
     ):
         self.corridor_nodes = corridor_nodes
         self.reference_origin, self.reference_destination = reference_route
@@ -113,169 +120,260 @@ class TrafficPredictorEngine:
             corridor_nodes, self.reference_origin, self.reference_destination
         )
 
-        self.model_travel = RandomForestRegressor(n_estimators=200, random_state=42, n_jobs=-1)
-        self.model_parking = RandomForestRegressor(n_estimators=200, random_state=42, n_jobs=-1)
+        self.model_travel = RandomForestRegressor(
+            n_estimators=200,
+            max_depth=18,
+            min_samples_split=4,
+            min_samples_leaf=2,
+            random_state=42,
+            n_jobs=-1,
+        )
+        self.model_parking = RandomForestRegressor(
+            n_estimators=120,
+            max_depth=12,
+            min_samples_split=4,
+            random_state=42,
+            n_jobs=-1,
+        )
         self.is_trained = False
 
         self.model_dir = Path(model_dir)
-        self.live_history: List[dict] = []  # samples collected from the live engine
+        self.dataset_path = Path(dataset_path)
+        self.real_dataset_path = Path(real_dataset_path)
+        self.live_history: List[dict] = []
+        self.metrics: Dict[str, Any] = {}
+        self.feature_labels = list(self.FEATURE_LABELS)
 
-    # ------------------------------------------------------------------ #
-    # Data generation
-    # ------------------------------------------------------------------ #
-    def generate_synthetic_historical_dataset(self, days_count: int = 60) -> Tuple[pd.DataFrame, np.ndarray, np.ndarray]:
-        """
-        Generates synthetic training data across EVERY segment of the real
-        corridor (not just one route), so the model learns how travel time
-        scales with both time-of-day and distance. Distances are derived
-        from the actual CORRIDOR_NODES coordinates via haversine, keeping
-        this in sync with traffic_engine.py's geography.
-        """
-        np.random.seed(42)
+    def _node_index(self, name: str) -> int:
         names = list(self.corridor_nodes.keys())
-        segment_pairs = list(zip(names[:-1], names[1:])) + [
-            (self.reference_origin, self.reference_destination)
-        ]
+        return names.index(name) if name in names else -1
 
-        records = []
-        hours_per_day = 24
-        for origin, destination in segment_pairs:
-            dist_km = corridor_path_distance_km(self.corridor_nodes, origin, destination)
-            # Assume ~45 km/h average free-flow speed on this corridor,
-            # matching the ~38 min baseline traffic_engine.py uses for the
-            # full Durg -> Raipur route.
-            base_free_flow = max(dist_km / 45.0 * 60.0, 4.0)
+    def _normalize_dataframe(self, df: pd.DataFrame) -> pd.DataFrame:
+        """
+        Ensures any CSV dataset (generated, real API collected, or user-provided)
+        has all required numeric training columns derived cleanly.
+        """
+        out = df.copy()
 
-            hours = np.tile(np.arange(hours_per_day), days_count)
-            day_of_week = np.random.randint(0, 7, hours_per_day * days_count)
-            is_weekend = np.where(day_of_week >= 5, 1, 0)
+        # Parse hour / day_of_week from timestamp if missing
+        if "timestamp" in out.columns and ("hour" not in out.columns or "day_of_week" not in out.columns):
+            ts = pd.to_datetime(out["timestamp"], errors="coerce")
+            if "hour" not in out.columns:
+                out["hour"] = ts.dt.hour.fillna(12).astype(int)
+            if "day_of_week" not in out.columns:
+                out["day_of_week"] = ts.dt.weekday.fillna(0).astype(int)
 
-            morning_peak = np.exp(-((hours - 9) ** 2) / 4.0) * (base_free_flow * 0.55)
-            evening_peak = np.exp(-((hours - 18) ** 2) / 5.0) * (base_free_flow * 0.65)
-            weekend_factor = is_weekend * (-base_free_flow * 0.20)
-            noise = np.random.normal(0, base_free_flow * 0.06, hours_per_day * days_count)
+        if "is_weekend" not in out.columns:
+            out["is_weekend"] = (out["day_of_week"].astype(int) >= 5).astype(int)
 
-            y_travel = base_free_flow + morning_peak + evening_peak + weekend_factor + noise
-            y_travel = np.clip(y_travel, base_free_flow * 0.9, base_free_flow * 2.0)
+        if "origin_idx" not in out.columns:
+            if "origin" in out.columns:
+                out["origin_idx"] = out["origin"].map(self._node_index).fillna(-1).astype(int)
+            else:
+                out["origin_idx"] = 0
 
-            for h, d, w, y in zip(hours, day_of_week, is_weekend, y_travel):
-                records.append({
-                    "hour": h, "day_of_week": d, "is_weekend": w,
-                    "distance_km": round(dist_km, 2), "travel_mins": round(float(y), 1),
-                })
+        if "dest_idx" not in out.columns:
+            if "destination" in out.columns:
+                out["dest_idx"] = out["destination"].map(self._node_index).fillna(-1).astype(int)
+            else:
+                out["dest_idx"] = len(self.corridor_nodes) - 1
 
-        df = pd.DataFrame(records)
-        X = df[["hour", "day_of_week", "is_weekend", "distance_km"]]
-        y_travel = df["travel_mins"].values
+        if "distance_km" not in out.columns:
+            if "origin" in out.columns and "destination" in out.columns:
+                out["distance_km"] = [
+                    round(corridor_path_distance_km(self.corridor_nodes, str(o), str(d)), 2)
+                    for o, d in zip(out["origin"], out["destination"])
+                ]
+            else:
+                out["distance_km"] = self.reference_distance_km
 
-        # Parking occupancy stays corridor-hub-generic (not distance dependent)
-        hours_all = df["hour"].values
-        parking_base = 25.0 + (np.sin((hours_all - 12) / 3.5) ** 2) * 55.0
-        parking_noise = np.random.normal(0, 3.0, len(df))
-        y_parking = np.clip(parking_base + parking_noise, 10.0, 98.0)
+        if "parking_occupancy_pct" not in out.columns:
+            hours_all = out["hour"].astype(float).values
+            out["parking_occupancy_pct"] = np.clip(
+                25.0 + (np.sin((hours_all - 12.0) / 3.5) ** 2) * 55.0, 10.0, 96.0
+            )
 
-        return X, y_travel, y_parking
+        out = out.dropna(subset=["hour", "day_of_week", "distance_km", "travel_mins"]).reset_index(drop=True)
+        return out
 
-    # ------------------------------------------------------------------ #
-    # Training
-    # ------------------------------------------------------------------ #
-    def train_models(self, extra_X: Optional[pd.DataFrame] = None,
-                      extra_y_travel: Optional[np.ndarray] = None) -> Tuple[float, float]:
-        """Trains both Random Forest models. Optionally blends in real
-        live-observed data (see sync_with_live_engine) alongside the
-        synthetic dataset."""
-        X, y_travel, y_parking = self.generate_synthetic_historical_dataset()
+    def load_training_dataset(
+        self,
+        dataset_path: Optional[str] = None,
+        real_dataset_path: Optional[str] = None,
+        pure_real: bool = False,
+    ) -> pd.DataFrame:
+        """
+        Loads training data from CSV on disk.
+        If `pure_real=True`, trains exclusively on `real_dataset_path`.
+        Otherwise, loads `dataset_path` (generating it via `generate_sample_data.py`
+        if missing) and blends in `real_dataset_path` if available.
+        """
+        base_csv = Path(dataset_path) if dataset_path else self.dataset_path
+        real_csv = Path(real_dataset_path) if real_dataset_path else self.real_dataset_path
+
+        if pure_real:
+            if not real_csv.exists():
+                raise FileNotFoundError(
+                    f"Real dataset not found at {real_csv}. Run collect_real_dataset.py first."
+                )
+            df_real = self._normalize_dataframe(pd.read_csv(real_csv))
+            logger.info("Loaded %d pure real records from %s", len(df_real), real_csv)
+            return df_real
+
+        if not base_csv.exists():
+            logger.info("Base dataset %s not found. Generating corridor dataset...", base_csv)
+            from generate_sample_data import generate_corridor_datasets
+            generate_corridor_datasets(output_dir=str(base_csv.parent if str(base_csv.parent) else "."))
+
+        df_base = self._normalize_dataframe(pd.read_csv(base_csv))
+        logger.info("Loaded %d corridor dataset records from %s", len(df_base), base_csv)
+
+        if real_csv.exists():
+            df_real_raw = pd.read_csv(real_csv)
+            if len(df_real_raw) > 0:
+                df_real = self._normalize_dataframe(df_real_raw)
+                # Give real-world observations extra weight when blending with baseline
+                repeat = max(1, min(15, len(df_base) // max(len(df_real), 1) // 10))
+                df_base = pd.concat([df_base] + [df_real] * repeat, ignore_index=True)
+                logger.info("Blended %d real rows (x%d weight) from %s", len(df_real), repeat, real_csv)
+
+        return df_base
+
+    def train_models(
+        self,
+        extra_X: Optional[pd.DataFrame] = None,
+        extra_y_travel: Optional[np.ndarray] = None,
+        dataset_path: Optional[str] = None,
+        real_dataset_path: Optional[str] = None,
+        pure_real: bool = False,
+    ) -> Tuple[float, float]:
+        """Trains both Travel Time and Parking Random Forest models from CSV dataset."""
+        df = self.load_training_dataset(
+            dataset_path=dataset_path,
+            real_dataset_path=real_dataset_path,
+            pure_real=pure_real,
+        )
+
+        X = df[self.FEATURE_COLS].copy()
+        y_travel = df["travel_mins"].astype(float).values
+        y_parking = df["parking_occupancy_pct"].astype(float).values
 
         if extra_X is not None and extra_y_travel is not None and len(extra_X) > 0:
-            # Oversample live data slightly so real observations carry more
-            # weight than a single synthetic row would.
-            repeat = max(1, len(X) // max(len(extra_X), 1) // 20)
-            X = pd.concat([X] + [extra_X] * repeat, ignore_index=True)
+            extra_norm = extra_X.copy()
+            for col in self.FEATURE_COLS:
+                if col not in extra_norm.columns:
+                    extra_norm[col] = -1
+            extra_norm = extra_norm[self.FEATURE_COLS]
+            repeat = max(1, len(X) // max(len(extra_norm), 1) // 20)
+            X = pd.concat([X] + [extra_norm] * repeat, ignore_index=True)
             y_travel = np.concatenate([y_travel] + [extra_y_travel] * repeat)
-            logger.info("Blended %d live samples (x%d weight) into training set.", len(extra_X), repeat)
 
         X_train, X_test, y_tr_train, y_tr_test = train_test_split(
             X, y_travel, test_size=0.2, random_state=42
         )
         self.model_travel.fit(X_train, y_tr_train)
-        mae_travel = round(mean_absolute_error(y_tr_test, self.model_travel.predict(X_test)), 2)
+        preds_tr = self.model_travel.predict(X_test)
 
-        # Parking model trains on the (unmodified) synthetic-only features
-        X_park, _, y_parking = self.generate_synthetic_historical_dataset()
+        mae_travel = round(float(mean_absolute_error(y_tr_test, preds_tr)), 2)
+        rmse_travel = round(float(root_mean_squared_error(y_tr_test, preds_tr)), 2)
+        r2_travel = round(float(r2_score(y_tr_test, preds_tr)), 4)
+        mape_travel = round(
+            float(np.mean(np.abs((y_tr_test - preds_tr) / np.maximum(y_tr_test, 1.0))) * 100), 2
+        )
+
+        X_park = df[self.PARKING_COLS]
         Xp_train, Xp_test, yp_train, yp_test = train_test_split(
-            X_park[["hour", "day_of_week", "is_weekend"]], y_parking, test_size=0.2, random_state=42
+            X_park, y_parking, test_size=0.2, random_state=42
         )
         self.model_parking.fit(Xp_train, yp_train)
-        mae_parking = round(mean_absolute_error(yp_test, self.model_parking.predict(Xp_test)), 2)
+        preds_pk = self.model_parking.predict(Xp_test)
+        mae_parking = round(float(mean_absolute_error(yp_test, preds_pk)), 2)
+        r2_parking = round(float(r2_score(yp_test, preds_pk)), 4)
+
+        importances = {
+            col: round(float(val), 4)
+            for col, val in zip(self.FEATURE_COLS, self.model_travel.feature_importances_)
+        }
 
         self.is_trained = True
-        logger.info("Training complete. Travel MAE=%.2f min, Parking MAE=%.2f%%", mae_travel, mae_parking)
+        self.metrics = {
+            "samples_total": int(len(X)),
+            "samples_train": int(len(X_train)),
+            "samples_test": int(len(X_test)),
+            "travel_mae_mins": mae_travel,
+            "travel_rmse_mins": rmse_travel,
+            "travel_r2_score": r2_travel,
+            "travel_mape_pct": mape_travel,
+            "parking_mae_pct": mae_parking,
+            "parking_r2_score": r2_parking,
+            "feature_importances": importances,
+        }
+        logger.info(
+            "Training complete (%d samples). Travel R2=%.4f, MAE=±%.2f min | Parking R2=%.4f, MAE=±%.2f%%",
+            len(X), r2_travel, mae_travel, r2_parking, mae_parking,
+        )
         return mae_travel, mae_parking
 
     def save(self, name: str = "traffic_predictor") -> None:
         self.model_dir.mkdir(parents=True, exist_ok=True)
-        joblib.dump(self.model_travel, self.model_dir / f"{name}_travel.joblib")
-        joblib.dump(self.model_parking, self.model_dir / f"{name}_parking.joblib")
-        logger.info("Models saved to %s/", self.model_dir)
+        joblib.dump(self.model_travel, self.model_dir / f"{name}_travel.joblib", compress=3)
+        joblib.dump(self.model_parking, self.model_dir / f"{name}_parking.joblib", compress=3)
+        with open(self.model_dir / "model_metrics.json", "w", encoding="utf-8") as f:
+            json.dump(self.metrics, f, indent=2)
+        logger.info("Models & metrics saved to %s/", self.model_dir)
 
     def load(self, name: str = "traffic_predictor") -> bool:
         travel_path = self.model_dir / f"{name}_travel.joblib"
         parking_path = self.model_dir / f"{name}_parking.joblib"
+        metrics_path = self.model_dir / "model_metrics.json"
         if travel_path.exists() and parking_path.exists():
-            self.model_travel = joblib.load(travel_path)
-            self.model_parking = joblib.load(parking_path)
-            self.is_trained = True
-            logger.info("Loaded existing models from %s/", self.model_dir)
-            return True
+            try:
+                loaded_travel = joblib.load(travel_path)
+                # Ensure loaded model feature count matches current schema
+                if getattr(loaded_travel, "n_features_in_", len(self.FEATURE_COLS)) != len(self.FEATURE_COLS):
+                    logger.info("Saved model feature schema differs; triggering fresh retrain.")
+                    return False
+                self.model_travel = loaded_travel
+                self.model_parking = joblib.load(parking_path)
+                if metrics_path.exists():
+                    with open(metrics_path, "r", encoding="utf-8") as f:
+                        self.metrics = json.load(f)
+                self.is_trained = True
+                logger.info("Loaded existing models from %s/", self.model_dir)
+                return True
+            except Exception as e:
+                logger.warning("Failed to load models: %s", e)
         return False
 
-    # ------------------------------------------------------------------ #
-    # Live-data synchronization
-    # ------------------------------------------------------------------ #
     def sync_with_live_engine(self, engine: MapplsTrafficEngine, retrain: bool = True) -> int:
-        """
-        Pulls a fresh live snapshot for every corridor segment from
-        MapplsTrafficEngine and stores it as a training sample tagged with
-        the CURRENT hour/day. Call this periodically (e.g. hourly cron) to
-        let the model absorb real conditions over time. Returns the number
-        of samples collected.
-        """
         snapshot = engine.fetch_corridor_snapshot(self.corridor_nodes)
         now = datetime.datetime.now()
 
         new_samples = 0
         for seg_name, result in snapshot.items():
             origin, destination = [s.strip() for s in seg_name.split("->")]
-            try:
-                dist_km = corridor_path_distance_km(self.corridor_nodes, origin, destination)
-            except ValueError:
-                continue
+            dist_km = corridor_path_distance_km(self.corridor_nodes, origin, destination)
             self.live_history.append({
                 "hour": now.hour,
                 "day_of_week": now.weekday(),
                 "is_weekend": int(now.weekday() >= 5),
                 "distance_km": round(dist_km, 2),
+                "origin_idx": self._node_index(origin),
+                "dest_idx": self._node_index(destination),
                 "travel_mins": result.live_mins,
             })
             new_samples += 1
 
-        logger.info("Collected %d live samples from MapplsTrafficEngine.", new_samples)
-
         if retrain and self.live_history:
             live_df = pd.DataFrame(self.live_history)
             self.train_models(
-                extra_X=live_df[["hour", "day_of_week", "is_weekend", "distance_km"]],
+                extra_X=live_df[self.FEATURE_COLS],
                 extra_y_travel=live_df["travel_mins"].values,
             )
         return new_samples
 
-    # ------------------------------------------------------------------ #
-    # Prediction
-    # ------------------------------------------------------------------ #
     def _predict_with_confidence(self, model: RandomForestRegressor, input_row: pd.DataFrame) -> Tuple[float, float, float]:
-        """Returns (mean, low, high) using the spread across individual trees
-        in the forest as an approximate 90% confidence interval."""
-        row_values = input_row.values  # individual trees don't carry feature-name metadata
+        row_values = input_row.values
         tree_preds = np.array([tree.predict(row_values)[0] for tree in model.estimators_])
         mean = float(tree_preds.mean())
         low = float(np.percentile(tree_preds, 5))
@@ -285,33 +383,36 @@ class TrafficPredictorEngine:
     def predict(
         self,
         hour: int,
-        day_of_week_str: str,
+        day_of_week_str: str = "Monday",
         origin: Optional[str] = None,
         destination: Optional[str] = None,
     ) -> TrafficForecast:
-        """Predicts travel time + parking occupancy for a given hour/day
-        along a given corridor segment (defaults to the reference route)."""
         if not self.is_trained:
-            self.train_models()
+            if not self.load():
+                self.train_models()
+                self.save()
 
         origin = origin or self.reference_origin
         destination = destination or self.reference_destination
-        dist_km = corridor_path_distance_km(self.corridor_nodes, origin, destination)
-        free_flow_mins = max(dist_km / 45.0 * 60.0, 4.0)
+        dist_km = round(corridor_path_distance_km(self.corridor_nodes, origin, destination), 2)
+        avg_speed_kmh = 46.0 if dist_km >= 15.0 else 42.0
+        free_flow_mins = max(round((dist_km / avg_speed_kmh) * 60.0, 1), 3.0)
 
         day_num = DAYS_MAP.get(day_of_week_str, 0)
         is_wknd = int(day_num >= 5)
+        o_idx = self._node_index(origin)
+        d_idx = self._node_index(destination)
 
         travel_input = pd.DataFrame(
-            [[hour, day_num, is_wknd, dist_km]],
-            columns=["hour", "day_of_week", "is_weekend", "distance_km"],
+            [[hour, day_num, is_wknd, dist_km, o_idx, d_idx]],
+            columns=self.FEATURE_COLS,
         )
         parking_input = pd.DataFrame(
-            [[hour, day_num, is_wknd]], columns=["hour", "day_of_week", "is_weekend"]
+            [[hour, day_num, is_wknd]], columns=self.PARKING_COLS
         )
 
         pred_travel, low, high = self._predict_with_confidence(self.model_travel, travel_input)
-        pred_parking = round(self.model_parking.predict(parking_input)[0], 1)
+        pred_parking = round(float(self.model_parking.predict(parking_input)[0]), 1)
 
         congestion_index = round(pred_travel / max(free_flow_mins, 1.0), 2)
         status_label, status_color = MapplsTrafficEngine.classify_congestion(congestion_index)
@@ -337,7 +438,6 @@ class TrafficPredictorEngine:
         origin: Optional[str] = None,
         destination: Optional[str] = None,
     ) -> TrafficForecast:
-        """Predicts for an explicit future datetime object."""
         day_name = DAYS_LIST[target_dt.weekday()]
         forecast = self.predict(target_dt.hour, day_name, origin, destination)
         forecast.target_datetime = target_dt.strftime("%A, %d %b %Y @ %H:%M")
@@ -352,11 +452,6 @@ class TrafficPredictorEngine:
         destination: Optional[str] = None,
         from_dt: Optional[datetime.datetime] = None,
     ) -> TrafficForecast:
-        """
-        Convenience wrapper for requests like "6:00 PM next Tuesday".
-        Finds the next occurrence of `weekday_name` at `hour`:`minute` that
-        is strictly in the future relative to `from_dt` (defaults to now).
-        """
         if weekday_name not in DAYS_MAP:
             raise ValueError(f"Unknown weekday: {weekday_name!r}")
 
@@ -374,8 +469,6 @@ class TrafficPredictorEngine:
     def predict_full_corridor(
         self, hour: int, day_of_week_str: str
     ) -> List[TrafficForecast]:
-        """Predicts every consecutive segment of the corridor for the given
-        hour/day in one call — useful for a full-route forecast dashboard."""
         names = list(self.corridor_nodes.keys())
         return [
             self.predict(hour, day_of_week_str, o, d)
@@ -383,42 +476,11 @@ class TrafficPredictorEngine:
         ]
 
 
-# Quick test runner
 if __name__ == "__main__":
     predictor = TrafficPredictorEngine()
-
-    if not predictor.load():
-        mae_t, mae_p = predictor.train_models()
-        predictor.save()
-        print("=== ML MODEL TRAINING COMPLETE ===")
-        print(f"Travel Time Model MAE : ±{mae_t} minutes")
-        print(f"Parking Model MAE     : ±{mae_p}% occupancy\n")
-    else:
-        print("=== LOADED EXISTING MODELS FROM DISK ===\n")
-
-    # Sample prediction: Friday @ 6 PM, Durg -> Raipur (reference route)
-    forecast = predictor.predict(hour=18, day_of_week_str="Friday")
-    print("--- SAMPLE PREDICTION (Friday @ 6:00 PM, Durg -> Raipur) ---")
-    print(f"Predicted Travel Time : {forecast.predicted_travel_mins} mins "
-          f"(90% CI: {forecast.travel_mins_low}-{forecast.travel_mins_high})")
-    print(f"Predicted Parking     : {forecast.predicted_parking_pct}%")
-    print(f"Congestion            : {forecast.congestion_index}x — {forecast.status_label}\n")
-
-    # Requested scenario: "6:00 PM next Tuesday"
-    next_tue = predictor.predict_next_weekday("Tuesday", hour=18)
-    print(f"--- FORECAST: {next_tue.target_datetime} ({next_tue.origin} -> {next_tue.destination}) ---")
-    print(f"Predicted Travel Time : {next_tue.predicted_travel_mins} mins "
-          f"(90% CI: {next_tue.travel_mins_low}-{next_tue.travel_mins_high})")
-    print(f"Predicted Parking     : {next_tue.predicted_parking_pct}%")
-    print(f"Congestion            : {next_tue.congestion_index}x — {next_tue.status_label}\n")
-
-    # Full corridor forecast for the same future slot
-    print("--- FULL CORRIDOR FORECAST (Tuesday @ 18:00) ---")
-    for seg in predictor.predict_full_corridor(hour=18, day_of_week_str="Tuesday"):
-        print(f"{seg.origin:22s} -> {seg.destination:25s} | {seg.predicted_travel_mins:5.1f} min | {seg.status_label}")
-
-    # Optional: sync with the live engine (uses fallback heuristic if no API key)
-    print("\n--- SYNCING WITH LIVE TRAFFIC ENGINE ---")
-    live_engine = MapplsTrafficEngine()
-    n = predictor.sync_with_live_engine(live_engine)
-    print(f"Absorbed {n} live samples into the model and retrained.")
+    mae_t, mae_p = predictor.train_models()
+    predictor.save()
+    print("=== MODEL TRAINING COMPLETE ===")
+    print(f"Travel Time R2: {predictor.metrics['travel_r2_score']} | MAE: ±{mae_t} mins | Parking MAE: ±{mae_p}%")
+    f = predictor.predict(hour=9, day_of_week_str="Monday")
+    print(f"Sample Prediction (Mon 9AM): {f.predicted_travel_mins}m ({f.status_label})")

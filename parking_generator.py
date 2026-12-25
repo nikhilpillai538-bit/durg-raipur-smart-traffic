@@ -56,11 +56,3 @@ class ParkingMockGenerator:
                 })
 
         return pd.DataFrame(records)
-
-# Direct execution test
-if __name__ == "__main__":
-    generator = ParkingMockGenerator(PARKING_HUBS)
-    df_snapshot = generator.fetch_snapshot()
-    
-    print("=== LIVE PARKING SNAPSHOT (DURG & RAIPUR) ===")
-    print(df_snapshot[["city", "location_name", "available_spots", "capacity", "status"]])

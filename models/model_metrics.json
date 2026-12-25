@@ -1,0 +1,19 @@
+{
+  "samples_total": 29415,
+  "samples_train": 23532,
+  "samples_test": 5883,
+  "travel_mae_mins": 1.8,
+  "travel_rmse_mins": 3.16,
+  "travel_r2_score": 0.9888,
+  "travel_mape_pct": 5.57,
+  "parking_mae_pct": 2.35,
+  "parking_r2_score": 0.9771,
+  "feature_importances": {
+    "hour": 0.0979,
+    "day_of_week": 0.0102,
+    "is_weekend": 0.0099,
+    "distance_km": 0.879,
+    "origin_idx": 0.0008,
+    "dest_idx": 0.0022
+  }
+}

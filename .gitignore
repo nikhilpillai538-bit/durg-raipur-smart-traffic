@@ -11,3 +11,7 @@ env/
 __pycache__/
 *.pyc
 .ipynb_checkpoints/
+
+# Ignore unused intermediate model files
+models/traffic_model.joblib
+models/parking_model.joblib
