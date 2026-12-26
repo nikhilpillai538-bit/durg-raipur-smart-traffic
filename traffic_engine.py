@@ -93,7 +93,8 @@ class MapplsTrafficEngine:
         max_retries: int = 3,
         request_timeout: int = 6,
     ):
-        self.api_key = api_key or os.environ.get("MAPPLS_API_KEY")
+        raw_key = api_key or os.environ.get("MAPPLS_API_KEY")
+        self.api_key = raw_key.strip() if isinstance(raw_key, str) and raw_key.strip() else None
 
         if self._has_valid_key():
             logger.info(

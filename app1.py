@@ -1,6 +1,7 @@
 # app.py
 import os
 import time
+import hashlib
 import datetime
 
 import numpy as np
@@ -336,7 +337,7 @@ def load_ml_engine() -> TrafficPredictorEngine:
 
 
 @st.cache_data(ttl=60)
-def get_live_traffic(_engine: MapplsTrafficEngine, o_lat, o_lon, d_lat, d_lon):
+def get_live_traffic(_engine: MapplsTrafficEngine, o_lat, o_lon, d_lat, d_lon, key_sig: str = ""):
     return _engine.fetch_live_travel_time(o_lat, o_lon, d_lat, d_lon)
 
 
@@ -346,12 +347,12 @@ def get_parking_snapshot(_gen: ParkingMockGenerator) -> pd.DataFrame:
 
 
 @st.cache_data(ttl=3600)
-def get_route_geometry(_engine: MapplsTrafficEngine, o_lat, o_lon, d_lat, d_lon):
+def get_route_geometry(_engine: MapplsTrafficEngine, o_lat, o_lon, d_lat, d_lon, key_sig: str = ""):
     return _engine.fetch_route_geometry(o_lat, o_lon, d_lat, d_lon)
 
 
 @st.cache_data(ttl=60)
-def get_corridor_snapshot(_engine: MapplsTrafficEngine):
+def get_corridor_snapshot(_engine: MapplsTrafficEngine, key_sig: str = ""):
     return _engine.fetch_corridor_snapshot()
 
 
@@ -537,17 +538,25 @@ auto_refresh = st.sidebar.checkbox("🔄 Enable Auto-Refresh (60s)", value=False
 # ==========================================
 # LIVE DATA
 # ==========================================
-traffic_engine = MapplsTrafficEngine(api_key=api_key or None)
+resolved_api_key = (api_key or "").strip() or os.environ.get("MAPPLS_API_KEY", "").strip()
+if not resolved_api_key:
+    try:
+        resolved_api_key = str(st.secrets.get("MAPPLS_API_KEY", "")).strip()
+    except Exception:
+        resolved_api_key = ""
+
+key_sig = hashlib.sha256(resolved_api_key.encode("utf-8")).hexdigest()[:8] if resolved_api_key else "none"
+traffic_engine = MapplsTrafficEngine(api_key=resolved_api_key or None)
 orig_coords = CORRIDOR_NODES[origin_node]
 dest_coords = CORRIDOR_NODES[dest_node]
 
 live = get_live_traffic(
-    traffic_engine, orig_coords["lat"], orig_coords["lon"], dest_coords["lat"], dest_coords["lon"]
+    traffic_engine, orig_coords["lat"], orig_coords["lon"], dest_coords["lat"], dest_coords["lon"], key_sig=key_sig
 )
 df_parking = get_parking_snapshot(parking_gen)
 avg_available_spots = int(df_parking["available_spots"].mean())
 
-snapshot = get_corridor_snapshot(traffic_engine)
+snapshot = get_corridor_snapshot(traffic_engine, key_sig=key_sig)
 bottleneck_info = predict_route_bottlenecks(snapshot, origin_node, dest_node)
 
 # Passively log real Mappls API observations to real_traffic_dataset.csv (at most once every 10 mins)
@@ -775,7 +784,7 @@ with tab1:
             ).add_to(m)
 
         route_points = get_route_geometry(
-            traffic_engine, orig_coords["lat"], orig_coords["lon"], dest_coords["lat"], dest_coords["lon"]
+            traffic_engine, orig_coords["lat"], orig_coords["lon"], dest_coords["lat"], dest_coords["lon"], key_sig=key_sig
         )
         folium.PolyLine(
             route_points,
