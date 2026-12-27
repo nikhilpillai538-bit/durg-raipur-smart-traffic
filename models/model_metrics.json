@@ -1,19 +1,19 @@
 {
-  "samples_total": 29415,
-  "samples_train": 23532,
-  "samples_test": 5883,
-  "travel_mae_mins": 1.8,
-  "travel_rmse_mins": 3.16,
-  "travel_r2_score": 0.9888,
-  "travel_mape_pct": 5.57,
-  "parking_mae_pct": 2.35,
-  "parking_r2_score": 0.9771,
+  "samples_total": 31556,
+  "samples_train": 25244,
+  "samples_test": 6312,
+  "travel_mae_mins": 1.86,
+  "travel_rmse_mins": 3.21,
+  "travel_r2_score": 0.9881,
+  "travel_mape_pct": 6.76,
+  "parking_mae_pct": 2.94,
+  "parking_r2_score": 0.9471,
   "feature_importances": {
-    "hour": 0.0979,
-    "day_of_week": 0.0102,
-    "is_weekend": 0.0099,
-    "distance_km": 0.879,
-    "origin_idx": 0.0008,
-    "dest_idx": 0.0022
+    "hour": 0.0944,
+    "day_of_week": 0.0092,
+    "is_weekend": 0.01,
+    "distance_km": 0.8831,
+    "origin_idx": 0.001,
+    "dest_idx": 0.0024
   }
 }

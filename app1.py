@@ -336,7 +336,12 @@ def load_ml_engine() -> TrafficPredictorEngine:
     return predictor
 
 
-@st.cache_data(ttl=60)
+@st.cache_resource
+def get_traffic_engine(api_key_val: str, key_sig: str) -> MapplsTrafficEngine:
+    return MapplsTrafficEngine(api_key=api_key_val or None)
+
+
+@st.cache_data(ttl=300)
 def get_live_traffic(_engine: MapplsTrafficEngine, o_lat, o_lon, d_lat, d_lon, key_sig: str = ""):
     return _engine.fetch_live_travel_time(o_lat, o_lon, d_lat, d_lon)
 
@@ -346,12 +351,12 @@ def get_parking_snapshot(_gen: ParkingMockGenerator) -> pd.DataFrame:
     return _gen.fetch_snapshot()
 
 
-@st.cache_data(ttl=3600)
+@st.cache_data(ttl=86400)
 def get_route_geometry(_engine: MapplsTrafficEngine, o_lat, o_lon, d_lat, d_lon, key_sig: str = ""):
     return _engine.fetch_route_geometry(o_lat, o_lon, d_lat, d_lon)
 
 
-@st.cache_data(ttl=60)
+@st.cache_data(ttl=600)
 def get_corridor_snapshot(_engine: MapplsTrafficEngine, key_sig: str = ""):
     return _engine.fetch_corridor_snapshot()
 
@@ -546,7 +551,7 @@ if not resolved_api_key:
         resolved_api_key = ""
 
 key_sig = hashlib.sha256(resolved_api_key.encode("utf-8")).hexdigest()[:8] if resolved_api_key else "none"
-traffic_engine = MapplsTrafficEngine(api_key=resolved_api_key or None)
+traffic_engine = get_traffic_engine(resolved_api_key, key_sig)
 orig_coords = CORRIDOR_NODES[origin_node]
 dest_coords = CORRIDOR_NODES[dest_node]
 
