@@ -109,8 +109,11 @@ st.markdown(
             color: {THEME['text']} !important;
         }}
 
-        /* Buttons */
-        div.stButton > button, section[data-testid="stSidebar"] div.stButton > button {{
+        /* Buttons & Download Buttons */
+        div.stButton > button,
+        div.stDownloadButton > button,
+        div[data-testid="stDownloadButton"] > button,
+        section[data-testid="stSidebar"] div.stButton > button {{
             background-color: {THEME['fig_bg']} !important;
             color: {THEME['text']} !important;
             border: 1px solid {THEME['grid']} !important;
@@ -118,10 +121,23 @@ st.markdown(
             padding: 6px 14px !important;
             font-weight: 600 !important;
         }}
-        div.stButton > button:hover, section[data-testid="stSidebar"] div.stButton > button:hover {{
+        div.stButton > button p,
+        div.stDownloadButton > button p,
+        div[data-testid="stDownloadButton"] > button p {{
+            color: {THEME['text']} !important;
+        }}
+        div.stButton > button:hover,
+        div.stDownloadButton > button:hover,
+        div[data-testid="stDownloadButton"] > button:hover,
+        section[data-testid="stSidebar"] div.stButton > button:hover {{
             background-color: {THEME['grid']} !important;
             color: {THEME['accent']} !important;
             border-color: {THEME['accent']} !important;
+        }}
+        div.stButton > button:hover p,
+        div.stDownloadButton > button:hover p,
+        div[data-testid="stDownloadButton"] > button:hover p {{
+            color: {THEME['accent']} !important;
         }}
 
         /* Executive Metric Card Styling */
@@ -286,6 +302,14 @@ st.markdown(
             border: 1px solid {THEME['grid']};
             border-radius: 10px;
             background-color: {THEME['fig_bg']} !important;
+        }}
+        div[data-testid="stExpander"] details > summary {{
+            background-color: {THEME['fig_bg']} !important;
+            color: {THEME['text']} !important;
+            border-radius: 10px;
+        }}
+        div[data-testid="stMetricValue"] {{
+            color: {THEME['accent']} !important;
         }}
     </style>
     """,
