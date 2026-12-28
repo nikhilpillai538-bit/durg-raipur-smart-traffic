@@ -311,6 +311,7 @@ st.markdown(
         div[data-testid="stMetricValue"] {{
             color: {THEME['accent']} !important;
         }}
+        {'div[data-testid="stAlert"] > div, div[data-testid="stNotification"], div.stAlert > div { background-color: #161A22 !important; color: #EEEEEE !important; border: 1px solid #2D323E !important; border-left: 4px solid #00BCD4 !important; border-radius: 10px !important; } div[data-testid="stAlert"] p, div[data-testid="stAlert"] strong, div[data-testid="stAlert"] span { color: #EEEEEE !important; }' if dark_mode else ''}
     </style>
     """,
     unsafe_allow_html=True,
